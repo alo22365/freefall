@@ -1,21 +1,27 @@
-"""Local, stdio-only optimized adapter for Freefall v0.3.0 on macOS.
+"""Local, stdio-only optimized adapter (v3) for Freefall v0.3.0 on macOS.
 
-Keeps Freefall.app untouched (preserving its signature and TCC grants), enforces
-Freefall's live Private-mode scope and safety boundaries, and adds two key upgrades:
-1. Window-bound background Quartz CGEventPostToPid execution (setting NSEvent
-   windowNumber field 51 + window-local top-left coordinates + chunked pixel
-   wheel scrolling + numeric PID resolution), fixing background canvas clicks,
-   wheel scrolling, and dragging on Chromium/AppKit without stealing focus.
-2. Fast in-process Accessibility snapshot mapped into Freefall JPEG pixel space
-   with smart auto-image attachment (text-only for DOM/native UI, auto JPEG for
-   canvas/visual targets), eliminating redundant read_file turns in Antigravity.
+Keeps /Applications/Freefall.app untouched (preserving its signature and TCC grants),
+enforces Freefall's live Private-mode scope and safety boundaries, and provides:
+1. Window-bound background Quartz CGEventPostToPid execution (NSEvent windowNumber
+   field 51 + window-local top-left coordinates + chunked pixel scrolling + smooth
+   HTML5/Pointer drag + numeric PID resolution + AXWebArea key routing).
+2. Fast in-process AX snapshot mapped into Freefall JPEG pixel space, including
+   scroll progress (y/max/pct), multi-window selection, and universal visual surface
+   detection (canvas, large image, SVG/diagram).
+3. Smart auto-image attachment with lightweight 100px JPEG-pixel coordinate ruler
+   overlay and optional crop zoom so visual/canvas coordinates can be read directly
+   without mental ratio math.
+4. Lightweight live socket probe (`tasks`) on warm text-only observes to avoid
+   redundant JPEG transfers while keeping strict live-connection verification.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
+import math
 import os
 import re
 import shlex
@@ -28,6 +34,7 @@ import ApplicationServices as AS
 import CoreFoundation as CF
 import Quartz as Q
 from AppKit import NSEvent, NSEventTypeKeyDown, NSWorkspace
+from PIL import Image, ImageDraw, ImageFont
 from freefall.act.keys import KEY_CODES, MODIFIERS, flags_for, normalize_key
 from freefall.mcp import build
 from freefall.server import socket_path
@@ -79,6 +86,7 @@ INTERACTIVE_ROLES = {
 }
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"}
 SKIP_SUBTREE_ROLES = {"AXToolbar", "AXTabGroup", "AXMenuBar"}
+VISUAL_KEYWORDS = ("canvas", "svg", "graphic", "diagram", "chart", "map")
 
 
 def _jpeg_size(raw: bytes) -> tuple[int, int] | None:
@@ -112,6 +120,105 @@ def _jpeg_size(raw: bytes) -> tuple[int, int] | None:
     return None
 
 
+def _draw_coordinate_ruler(
+    jpeg_b64: str,
+    canvas_rects: list[list[int]] | None = None,
+    crop: list[int] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Overlay a lightweight JPEG-pixel coordinate ruler & faint grid (labels always in full-frame JPEG pixels)."""
+    raw = base64.b64decode(jpeg_b64)
+    img = Image.open(io.BytesIO(raw)).convert("RGBA")
+    full_w, full_h = img.size
+
+    ox, oy, cw, ch = 0, 0, full_w, full_h
+    scale = 1.0
+    if crop and len(crop) == 4:
+        cx, cy, rw, rh = [int(v) for v in crop]
+        x1 = max(0, min(full_w - 2, cx))
+        y1 = max(0, min(full_h - 2, cy))
+        x2 = max(x1 + 2, min(full_w, cx + max(2, rw)))
+        y2 = max(y1 + 2, min(full_h, cy + max(2, rh)))
+        img = img.crop((x1, y1, x2, y2))
+        ox, oy, cw, ch = x1, y1, x2 - x1, y2 - y1
+        # Upscale small crops for legibility while keeping labels in original JPEG pixels
+        max_dim = max(cw, ch)
+        if max_dim < 720:
+            scale = min(2.0, 720.0 / max(1, max_dim))
+            img = img.resize((round(cw * scale), round(ch * scale)), Image.Resampling.LANCZOS)
+
+    w, h = img.size
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font = ImageFont.load_default()
+
+    # Use 50px grid for zoomed crops, 100px for full-frame images
+    major_step = 50 if (crop is not None and max(cw, ch) <= 600) else 100
+    minor_step = major_step // 2
+
+    def to_img_x(orig_x: int) -> int:
+        return round((orig_x - ox) * scale)
+
+    def to_img_y(orig_y: int) -> int:
+        return round((orig_y - oy) * scale)
+
+    def draw_pill(px: int, py: int, text: str) -> None:
+        tw = len(text) * 6 + 6
+        th = 13
+        rx = max(1, min(w - tw - 1, px))
+        ry = max(1, min(h - th - 1, py))
+        draw.rectangle([(rx, ry), (rx + tw, ry + th)], fill=(15, 23, 42, 190))
+        draw.text((rx + 3, ry + 2), text, fill=(255, 255, 255, 255), font=font)
+
+    # Start from first multiple of minor_step inside [ox, ox + cw]
+    x_start = ((ox + minor_step - 1) // minor_step) * minor_step
+    for gx in range(x_start, ox + cw, minor_step):
+        ix = to_img_x(gx)
+        if not (0 <= ix < w):
+            continue
+        if gx % major_step == 0:
+            draw.line([(ix, 0), (ix, h)], fill=(37, 99, 235, 58), width=1)
+            draw_pill(ix - 12, 2, str(gx))
+        else:
+            draw.line([(ix, 0), (ix, h)], fill=(37, 99, 235, 26), width=1)
+            draw.line([(ix, 0), (ix, 7)], fill=(15, 23, 42, 140), width=1)
+
+    y_start = ((oy + minor_step - 1) // minor_step) * minor_step
+    for gy in range(y_start, oy + ch, minor_step):
+        iy = to_img_y(gy)
+        if not (0 <= iy < h):
+            continue
+        if gy % major_step == 0:
+            draw.line([(0, iy), (w, iy)], fill=(37, 99, 235, 58), width=1)
+            draw_pill(2, iy - 6, str(gy))
+        else:
+            draw.line([(0, iy), (w, iy)], fill=(37, 99, 235, 26), width=1)
+            draw.line([(0, iy), (7, iy)], fill=(15, 23, 42, 140), width=1)
+
+    # Extra crisp ticks along the top/left border of detected canvas/visual boxes
+    if canvas_rects and crop is None:
+        for rect in canvas_rects[:3]:
+            rx, ry, rw, rh = rect
+            draw.rectangle([(rx, ry), (rx + rw, ry + rh)], outline=(37, 99, 235, 130), width=1)
+            cx_start = ((rx + major_step - 1) // major_step) * major_step
+            for gx in range(cx_start, rx + rw, major_step):
+                draw_pill(gx - 12, max(16, ry - 15), str(gx))
+            cy_start = ((ry + major_step - 1) // major_step) * major_step
+            for gy in range(cy_start, ry + rh, major_step):
+                draw_pill(max(26, rx - 28), gy - 6, str(gy))
+
+    out_img = Image.alpha_composite(img, overlay).convert("RGB")
+    buf = io.BytesIO()
+    out_img.save(buf, format="JPEG", quality=82)
+    meta = {
+        "grid_step_px": major_step,
+        "coord_space": "full_frame_jpeg_pixels",
+        "full_size": [full_w, full_h],
+    }
+    if crop is not None:
+        meta["crop_rect"] = [ox, oy, cw, ch]
+    return base64.b64encode(buf.getvalue()).decode("ascii"), meta
+
+
 @dataclass
 class FrameGeometry:
     pid: int
@@ -121,7 +228,8 @@ class FrameGeometry:
     area_y: float
     area_w: float
     area_h: float
-    windows: list[tuple[int, dict[str, float]]]
+    windows: list[tuple[int, dict[str, float], str]]
+    preferred_wid: int | None = None
 
     def shot_to_global(self, x: float, y: float) -> tuple[float, float]:
         x = min(max(float(x), 0.0), float(self.shot_w - 1))
@@ -140,11 +248,25 @@ class FrameGeometry:
         x2, y2 = self.global_to_shot(x + w, y + h)
         return (x1, y1, max(1, x2 - x1), max(1, y2 - y1))
 
+    def primary_window(self) -> tuple[int, dict[str, float], str] | None:
+        if self.preferred_wid is not None:
+            for item in self.windows:
+                if item[0] == self.preferred_wid:
+                    return item
+        if not self.windows:
+            return None
+        return max(self.windows, key=lambda item: item[1]["Width"] * item[1]["Height"])
+
     def window_at(self, gx: float, gy: float) -> tuple[int, dict[str, float]] | None:
-        for wid, b in self.windows:
+        if self.preferred_wid is not None:
+            for wid, b, _ in self.windows:
+                if wid == self.preferred_wid:
+                    return wid, b
+        for wid, b, _ in self.windows:
             if b["X"] <= gx <= b["X"] + b["Width"] and b["Y"] <= gy <= b["Y"] + b["Height"]:
                 return wid, b
-        return self.windows[0] if self.windows else None
+        pw = self.primary_window()
+        return (pw[0], pw[1]) if pw else None
 
 
 def _displays() -> list[tuple[float, float, float, float]]:
@@ -159,12 +281,12 @@ def _displays() -> list[tuple[float, float, float, float]]:
     return out
 
 
-def _pid_windows(pid: int) -> list[tuple[int, dict[str, float]]]:
+def _pid_windows(pid: int) -> list[tuple[int, dict[str, float], str]]:
     info = Q.CGWindowListCopyWindowInfo(
         Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements,
         Q.kCGNullWindowID,
     ) or []
-    out: list[tuple[int, dict[str, float]]] = []
+    out: list[tuple[int, dict[str, float], str]] = []
     for w in info:
         if w.get("kCGWindowOwnerPID") != pid or w.get("kCGWindowLayer") != 0:
             continue
@@ -174,22 +296,44 @@ def _pid_windows(pid: int) -> list[tuple[int, dict[str, float]]]:
         bw, bh = float(b["Width"]), float(b["Height"])
         if bw < 8 or bh < 8:
             continue
+        title = str(w.get("kCGWindowName") or "")
         out.append(
             (
                 int(w["kCGWindowNumber"]),
                 {"X": float(b["X"]), "Y": float(b["Y"]), "Width": bw, "Height": bh},
+                title,
             )
         )
     return out
 
 
-def _compute_geometry(pid: int, shot_w: int, shot_h: int) -> FrameGeometry:
+def _window_sig(wins: list[tuple[int, dict[str, float], str]]) -> tuple[Any, ...]:
+    return tuple((wid, round(b["X"]), round(b["Y"]), round(b["Width"]), round(b["Height"])) for wid, b, _ in wins)
+
+
+def _compute_geometry(
+    pid: int,
+    shot_w: int,
+    shot_h: int,
+    window_title: str | None = None,
+    preferred_wid: int | None = None,
+) -> FrameGeometry:
     """Replicate Freefall Capture.swift appRegion(pid, in: display, pad: 8)."""
     wins = _pid_windows(pid)
     if not wins:
         raise ValueError("Private app has no visible window on screen.")
-    # Pick display containing the first window's center
-    _, b0 = wins[0]
+
+    chosen_wid = preferred_wid
+    if window_title:
+        needle = window_title.strip().lower()
+        for wid, _, wt in wins:
+            if needle in wt.lower():
+                chosen_wid = wid
+                break
+
+    # Pick display containing the first normal window's center
+    largest = max(wins, key=lambda item: item[1]["Width"] * item[1]["Height"])
+    b0 = largest[1]
     cx0, cy0 = b0["X"] + b0["Width"] / 2.0, b0["Y"] + b0["Height"] / 2.0
     disps = _displays()
     disp = disps[0]
@@ -198,9 +342,8 @@ def _compute_geometry(pid: int, shot_w: int, shot_h: int) -> FrameGeometry:
             disp = d
             break
     dx, dy, dw, dh = disp
-    # Union of normal windows on that display
     xs1, ys1, xs2, ys2 = [], [], [], []
-    for _, b in wins:
+    for _, b, _ in wins:
         wx1, wy1 = b["X"], b["Y"]
         wx2, wy2 = wx1 + b["Width"], wy1 + b["Height"]
         if wx2 > dx and wx1 < dx + dw and wy2 > dy and wy1 < dy + dh:
@@ -217,7 +360,17 @@ def _compute_geometry(pid: int, shot_w: int, shot_h: int) -> FrameGeometry:
         ax2 = min(dx + dw, max(xs2) + pad)
         ay2 = min(dy + dh, max(ys2) + pad)
         ax, ay, aw, ah = ax1, ay1, max(1.0, ax2 - ax1), max(1.0, ay2 - ay1)
-    return FrameGeometry(pid=pid, shot_w=shot_w, shot_h=shot_h, area_x=ax, area_y=ay, area_w=aw, area_h=ah, windows=wins)
+    return FrameGeometry(
+        pid=pid,
+        shot_w=shot_w,
+        shot_h=shot_h,
+        area_x=ax,
+        area_y=ay,
+        area_w=aw,
+        area_h=ah,
+        windows=wins,
+        preferred_wid=chosen_wid,
+    )
 
 
 def _resolve_target_pid(who: str) -> int:
@@ -231,12 +384,10 @@ def _resolve_target_pid(who: str) -> int:
     q = who.lower()
     apps = NSWorkspace.sharedWorkspace().runningApplications() or []
     for app in apps:
-        bid = (app.bundleIdentifier() or "").lower()
-        if bid == q:
+        if (app.bundleIdentifier() or "").lower() == q:
             return int(app.processIdentifier())
     for app in apps:
-        name = (app.localizedName() or "").lower()
-        if name == q:
+        if (app.localizedName() or "").lower() == q:
             return int(app.processIdentifier())
     for app in apps:
         url = app.executableURL()
@@ -246,7 +397,7 @@ def _resolve_target_pid(who: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Fast in-process AX Snapshot
+# Fast in-process AX Snapshot (with scroll progress, multi-window & SVG/canvas)
 # ---------------------------------------------------------------------------
 
 
@@ -288,13 +439,54 @@ class AXInspector:
             self._enhanced_pids.add(pid)
         return app
 
-    def _find_web_area(self, app: Any, geom: FrameGeometry) -> tuple[Any, dict[str, float] | None]:
-        # Prefer the largest normal window of this PID (skip tiny macOS sharing indicator windows)
-        sorted_wins = sorted(geom.windows, key=lambda item: item[1]["Width"] * item[1]["Height"], reverse=True)
-        main_bounds = sorted_wins[0][1] if sorted_wins else None
+    def _match_ax_window(
+        self,
+        app: Any,
+        geom: FrameGeometry,
+        window_title: str | None = None,
+    ) -> tuple[Any | None, dict[str, float] | None]:
+        pw = geom.primary_window()
+        main_bounds = pw[1] if pw else None
+        ax_wins = list(self._attr(app, "AXWindows") or [])
+        if not ax_wins:
+            return None, main_bounds
 
-        # 1) Fast hit-test at interior points of the main window
+        if window_title:
+            needle = window_title.strip().lower()
+            for w in ax_wins:
+                t = str(self._attr(w, "AXTitle") or "")
+                if needle in t.lower():
+                    fr = self._frame(w)
+                    if fr:
+                        b = {"X": fr[0], "Y": fr[1], "Width": fr[2], "Height": fr[3]}
+                        # Update geom.preferred_wid if a CGWindow matches this frame
+                        for wid, cb, _ in geom.windows:
+                            if abs(cb["X"] - fr[0]) <= 4 and abs(cb["Y"] - fr[1]) <= 4 and abs(cb["Width"] - fr[2]) <= 4:
+                                geom.preferred_wid = wid
+                                break
+                        return w, b
+                    return w, main_bounds
+
+        # Match preferred CGWindow frame if set, else pick largest AXWindow
         if main_bounds:
+            for w in ax_wins:
+                fr = self._frame(w)
+                if fr and abs(fr[0] - main_bounds["X"]) <= 6 and abs(fr[1] - main_bounds["Y"]) <= 6 and abs(fr[2] - main_bounds["Width"]) <= 6:
+                    return w, main_bounds
+
+        ax_wins.sort(key=lambda w: (fr := self._frame(w)) and (fr[2] * fr[3]) or 0.0, reverse=True)
+        return ax_wins[0], main_bounds
+
+    def _find_web_area(
+        self,
+        app: Any,
+        geom: FrameGeometry,
+        window_title: str | None = None,
+    ) -> tuple[Any, dict[str, float] | None, Any | None]:
+        target_ax_win, main_bounds = self._match_ax_window(app, geom, window_title=window_title)
+
+        # 1) Fast hit-test inside target window bounds (only when single main window or matched bounds)
+        if main_bounds and not window_title:
             b = main_bounds
             probe_pts = (
                 (b["X"] + b["Width"] * 0.5, b["Y"] + b["Height"] * 0.55),
@@ -315,41 +507,82 @@ class AXInspector:
                         break
                     role = self._attr(cur, "AXRole")
                     if role == "AXWebArea":
-                        return cur, main_bounds
+                        return cur, main_bounds, target_ax_win
                     if role in ("AXWindow", "AXApplication"):
                         break
                     cur = self._attr(cur, "AXParent")
 
-        # 2) Fallback: walk down AXWindows (largest first) skipping toolbar/tabgroup
-        ax_wins = list(self._attr(app, "AXWindows") or [])
-        if not ax_wins:
-            return None, main_bounds
-        def _win_area(w_el: Any) -> float:
-            fr = self._frame(w_el)
-            return (fr[2] * fr[3]) if fr else 0.0
-        ax_wins.sort(key=_win_area, reverse=True)
-        for root in ax_wins:
-            q = [(root, 0)]
-            seen = 0
-            while q and seen < 260:
-                el, depth = q.pop(0)
-                seen += 1
-                role = str(self._attr(el, "AXRole") or "")
-                if role == "AXWebArea":
-                    return el, main_bounds
-                if role in SKIP_SUBTREE_ROLES or depth >= 16:
-                    continue
-                for ch in self._attr(el, "AXChildren") or []:
-                    q.append((ch, depth + 1))
-        return ax_wins[0], main_bounds
+        # 2) Fallback: walk down target AXWindow skipping toolbar/tabgroup
+        if target_ax_win is None:
+            return None, main_bounds, None
+        q = [(target_ax_win, 0)]
+        seen = 0
+        while q and seen < 260:
+            el, depth = q.pop(0)
+            seen += 1
+            role = str(self._attr(el, "AXRole") or "")
+            if role == "AXWebArea":
+                return el, main_bounds, target_ax_win
+            if role in SKIP_SUBTREE_ROLES or depth >= 16:
+                continue
+            for ch in self._attr(el, "AXChildren") or []:
+                q.append((ch, depth + 1))
+        return target_ax_win, main_bounds, target_ax_win
 
-    def snapshot(self, geom: FrameGeometry, max_nodes: int = 450) -> dict[str, Any]:
+    def _compute_scroll(self, web_area: Any, win_bounds: dict[str, float] | None) -> dict[str, Any] | None:
+        """Compute vertical scroll progress from AXWebArea children extent vs visible viewport."""
+        if web_area is None or win_bounds is None:
+            return None
+        web_fr = self._frame(web_area)
+        vp_y = web_fr[1] if web_fr else (win_bounds["Y"] + 88.0)
+        vp_h = web_fr[3] if web_fr else max(100.0, win_bounds["Height"] - 88.0)
+        vp_h = min(vp_h, win_bounds["Y"] + win_bounds["Height"] - vp_y)
+        if vp_h <= 40:
+            return None
+        children = self._attr(web_area, "AXChildren") or []
+        min_y: float | None = None
+        max_y: float | None = None
+        for ch in children[:80]:
+            fr = self._frame(ch)
+            if fr is None:
+                continue
+            y1, y2 = fr[1], fr[1] + fr[3]
+            min_y = y1 if min_y is None else min(min_y, y1)
+            max_y = y2 if max_y is None else max(max_y, y2)
+        if min_y is None or max_y is None:
+            return None
+        content_h = max_y - min_y
+        max_scroll = content_h - vp_h
+        if max_scroll <= 60:
+            return None
+        scrolled = max(0.0, vp_y - min_y)
+        pct = round(min(100.0, max(0.0, scrolled * 100.0 / max_scroll)))
+        return {"y": round(scrolled), "max": round(max_scroll), "pct": pct}
+
+    def snapshot(
+        self,
+        geom: FrameGeometry,
+        max_nodes: int = 450,
+        window_title: str | None = None,
+    ) -> dict[str, Any]:
         first_enhance = geom.pid not in self._enhanced_pids
         app = self.ensure_enhanced(geom.pid)
-        root, win_bounds = self._find_web_area(app, geom)
+        root, win_bounds, ax_win = self._find_web_area(app, geom, window_title=window_title)
         if first_enhance and (root is None or str(self._attr(root, "AXRole") or "") != "AXWebArea"):
             time.sleep(0.15)
-            root, win_bounds = self._find_web_area(app, geom)
+            root, win_bounds, ax_win = self._find_web_area(app, geom, window_title=window_title)
+
+        # List visible normal windows (skip tiny <120x80 capture indicator overlays)
+        win_list = []
+        for idx, (wid, b, wt) in enumerate(geom.windows):
+            if b["Width"] >= 120 and b["Height"] >= 80:
+                win_list.append({
+                    "wid": wid,
+                    "title": wt,
+                    "rect": list(geom.rect_to_shot(b["X"], b["Y"], b["Width"], b["Height"])),
+                    "selected": (wid == geom.preferred_wid) or (geom.preferred_wid is None and idx == 0),
+                })
+
         if root is None:
             return {
                 "elements": [],
@@ -357,16 +590,20 @@ class AXInspector:
                 "page_text": [],
                 "has_canvas": False,
                 "canvas_rects": [],
+                "scroll": None,
+                "windows": win_list,
                 "title": "",
                 "url": "",
             }
 
         root_role = str(self._attr(root, "AXRole") or "")
         title = str(self._attr(root, "AXTitle") or "")
+        if not title and ax_win is not None:
+            title = str(self._attr(ax_win, "AXTitle") or "")
         url_obj = self._attr(root, "AXURL")
         url = str(url_obj) if url_obj else ""
+        scroll_info = self._compute_scroll(root, win_bounds) if root_role == "AXWebArea" else None
 
-        # Clip visibility to the actual visible window viewport
         if win_bounds:
             vx1, vy1 = win_bounds["X"], win_bounds["Y"]
             vx2, vy2 = vx1 + win_bounds["Width"], vy1 + win_bounds["Height"]
@@ -374,10 +611,8 @@ class AXInspector:
             vx1, vy1 = geom.area_x, geom.area_y
             vx2, vy2 = vx1 + geom.area_w, vy1 + geom.area_h
 
-        # Also clip to AXWebArea's visible frame if smaller (scroll container)
         web_fr = self._frame(root)
         if root_role == "AXWebArea" and web_fr:
-            # AXWebArea height can be full document scrollHeight; keep window bounds as viewport clip
             vx1 = max(vx1, web_fr[0])
             vx2 = min(vx2, web_fr[0] + web_fr[2])
 
@@ -387,6 +622,8 @@ class AXInspector:
         seen_text: set[str] = set()
         canvas_rects: list[list[int]] = []
         has_canvas = False
+        doc_min_y: float | None = None
+        doc_max_y: float | None = None
 
         stack = [(root, 0)]
         visited = 0
@@ -400,17 +637,21 @@ class AXInspector:
                 continue
 
             subrole = str(self._attr(el, "AXSubrole") or "")
+            role_desc = str(self._attr(el, "AXRoleDescription") or "")
             dom_id = str(self._attr(el, "AXDOMIdentifier") or "")
             el_title = str(self._attr(el, "AXTitle") or "").strip()
             el_desc = str(self._attr(el, "AXDescription") or "").strip()
             val = self._attr(el, "AXValue")
             val_s = str(val).strip() if isinstance(val, (str, int, float)) else ""
             fr = self._frame(el)
+            children = self._attr(el, "AXChildren") or [] if depth < 14 else []
 
-            # Visibility filter: center must be inside visible viewport
             visible = False
             if fr:
                 fx, fy, fw, fh = fr
+                if depth > 0 and root_role == "AXWebArea" and fh < 20000:
+                    doc_min_y = fy if doc_min_y is None else min(doc_min_y, fy)
+                    doc_max_y = (fy + fh) if doc_max_y is None else max(doc_max_y, fy + fh)
                 cx, cy = fx + fw / 2.0, fy + fh / 2.0
                 if vx1 - 4 <= cx <= vx2 + 4 and vy1 - 4 <= cy <= vy2 + 4:
                     visible = True
@@ -420,30 +661,53 @@ class AXInspector:
                 sx, sy, sw, sh = geom.rect_to_shot(fx, fy, fw, fh)
                 scx, scy = sx + sw // 2, sy + sh // 2
 
-                # Detect canvas / large drawing surface
-                is_canvas = (
+                # Detect canvas, large image, SVG / graphic surface, or large empty drawing box
+                meta_lower = f"{subrole} {role_desc} {dom_id}".lower()
+                is_visual = (
                     role == "AXCanvas"
-                    or "canvas" in subrole.lower()
                     or (role == "AXImage" and fw >= 120 and fh >= 120)
+                    or (
+                        fw >= 140
+                        and fh >= 120
+                        and any(kw in meta_lower for kw in VISUAL_KEYWORDS)
+                    )
+                    or (
+                        role == "AXGroup"
+                        and not children
+                        and not el_title
+                        and not val_s
+                        and fw >= 240
+                        and fh >= 180
+                    )
                 )
-                if is_canvas:
-                    has_canvas = True
-                    canvas_rects.append([sx, sy, sw, sh])
-                    el_idx += 1
-                    element_map[el_idx] = (scx, scy)
-                    tag = f" id={dom_id}" if dom_id else ""
-                    elements.append(f"#{el_idx} canvas{tag} @({scx},{scy}) rect=[{sx},{sy},{sw},{sh}]")
+                # Detect contenteditable rich-text container
+                is_editable_group = (
+                    role == "AXGroup"
+                    and ("editable" in role_desc.lower() or dom_id in ("editor", "richtext", "content"))
+                    and bool(self._attr(el, "AXSelectedTextRange") is not None)
+                )
 
-                elif role in INTERACTIVE_ROLES:
+                if is_visual:
+                    has_canvas = True
+                    # Avoid duplicate nested rects
+                    if not any(abs(r[0] - sx) <= 6 and abs(r[1] - sy) <= 6 and abs(r[2] - sw) <= 12 for r in canvas_rects):
+                        canvas_rects.append([sx, sy, sw, sh])
+                        el_idx += 1
+                        element_map[el_idx] = (scx, scy)
+                        kind = "svg" if "svg" in meta_lower else "canvas"
+                        tag = f" id={dom_id}" if dom_id else ""
+                        elements.append(f"#{el_idx} {kind}{tag} @({scx},{scy}) rect=[{sx},{sy},{sw},{sh}]")
+
+                elif role in INTERACTIVE_ROLES or is_editable_group:
                     label = el_title or el_desc or (val_s if role not in TEXT_ROLES else "")
                     label = " ".join(label.split())[:80]
                     el_idx += 1
                     element_map[el_idx] = (scx, scy)
-                    short_role = role.removeprefix("AX").lower()
+                    short_role = "richtext" if is_editable_group else role.removeprefix("AX").lower()
                     entry = f"#{el_idx} {short_role}"
                     if label:
                         entry += f' "{label}"'
-                    if role in TEXT_ROLES and val_s:
+                    if (role in TEXT_ROLES or is_editable_group) and val_s:
                         entry += f' value="{val_s[:60]}"'
                     entry += f" @({scx},{scy})"
                     elements.append(entry)
@@ -454,16 +718,23 @@ class AXInspector:
                         if txt not in seen_text and len(page_text) < 40:
                             seen_text.add(txt)
                             page_text.append(txt[:120])
-                        # Also expose short labeled blocks (e.g. draggable box / drop target) with coords
                         if len(txt) <= 24 and fw <= 360 and fh <= 240:
                             el_idx += 1
                             element_map[el_idx] = (scx, scy)
                             elements.append(f'#{el_idx} text "{txt}" @({scx},{scy})')
 
-            if depth < 14:
-                children = self._attr(el, "AXChildren") or []
+            if children:
                 for ch in reversed(children):
                     stack.append((ch, depth + 1))
+
+        if scroll_info is None and root_role == "AXWebArea" and doc_min_y is not None and doc_max_y is not None:
+            vp_y = web_fr[1] if web_fr else (vy1 + 88.0)
+            vp_h = min(web_fr[3], vy2 - vp_y) if web_fr else max(100.0, vy2 - vp_y)
+            max_scroll = (doc_max_y - doc_min_y) - vp_h
+            if max_scroll > 80:
+                scrolled = max(0.0, vp_y - doc_min_y)
+                pct = round(min(100.0, max(0.0, scrolled * 100.0 / max_scroll)))
+                scroll_info = {"y": round(scrolled), "max": round(max_scroll), "pct": pct}
 
         return {
             "elements": elements[:100],
@@ -471,6 +742,8 @@ class AXInspector:
             "page_text": page_text,
             "has_canvas": has_canvas,
             "canvas_rects": canvas_rects,
+            "scroll": scroll_info,
+            "windows": win_list,
             "title": title,
             "url": url,
         }
@@ -482,7 +755,7 @@ class AXInspector:
 
 
 class WindowBoundExecutor:
-    """Delivers background click, double, drag, scroll, type, press to target_pid
+    """Delivers background click, double, drag, scroll, type, replace, press to target_pid
     without stealing focus or moving the real mouse cursor."""
 
     def __init__(self, ax: AXInspector) -> None:
@@ -611,18 +884,18 @@ class WindowBoundExecutor:
         if err != 0 or hit is None:
             return None
         cur = hit
-        for _ in range(4):
+        for _ in range(5):
             if cur is None:
                 break
             role = str(self.ax._attr(cur, "AXRole") or "")
-            if role in TEXT_ROLES:
+            if role in TEXT_ROLES or (role == "AXGroup" and self.ax._attr(cur, "AXSelectedTextRange") is not None):
                 AS.AXUIElementSetAttributeValue(cur, "AXFocused", True)
                 self._last_focused = cur
                 return cur
             cur = self.ax._attr(cur, "AXParent")
         return None
 
-    def _ax_type(self, pid: int, text: str) -> bool:
+    def _ax_type(self, pid: int, text: str, replace_all: bool = False) -> bool:
         app = self.ax.ensure_enhanced(pid)
         focused = self.ax._attr(app, "AXFocusedUIElement")
         candidates = [c for c in (focused, self._last_focused) if c is not None]
@@ -633,6 +906,21 @@ class WindowBoundExecutor:
                 continue
             before = self.ax._attr(el, "AXValue")
             before_s = str(before) if isinstance(before, (str, int, float)) else ""
+
+            if replace_all:
+                err_v, settable_v = AS.AXUIElementIsAttributeSettable(el, "AXValue", None)
+                if err_v == 0 and settable_v and AS.AXUIElementSetAttributeValue(el, "AXValue", text) == 0:
+                    for _ in range(8):
+                        after = self.ax._attr(el, "AXValue")
+                        after_s = str(after) if isinstance(after, (str, int, float)) else ""
+                        if after_s.strip() == text.strip():
+                            return True
+                        time.sleep(0.01)
+                # Fallback: select full range via AX and replace selection
+                rng = AS.AXValueCreate(AS.kAXValueCFRangeType, AS.CFRange(0, len(before_s.encode("utf-16-le")) // 2))
+                if rng is not None:
+                    AS.AXUIElementSetAttributeValue(el, "AXSelectedTextRange", rng)
+
             # 1) Try AXSelectedText
             err_s, settable_s = AS.AXUIElementIsAttributeSettable(el, "AXSelectedText", None)
             if err_s == 0 and settable_s:
@@ -640,13 +928,14 @@ class WindowBoundExecutor:
                     for _ in range(8):
                         after = self.ax._attr(el, "AXValue")
                         after_s = str(after) if isinstance(after, (str, int, float)) else ""
-                        if after_s != before_s and text in after_s:
+                        if (replace_all and after_s.strip() == text.strip()) or (not replace_all and after_s != before_s and text in after_s):
                             return True
                         time.sleep(0.01)
+
             # 2) Try AXValue
             err_v, settable_v = AS.AXUIElementIsAttributeSettable(el, "AXValue", None)
             if err_v == 0 and settable_v:
-                nxt = text if before_s in ("", "\n", "\r\n") else (before_s + text)
+                nxt = text if (replace_all or before_s in ("", "\n", "\r\n")) else (before_s + text)
                 if AS.AXUIElementSetAttributeValue(el, "AXValue", nxt) == 0:
                     for _ in range(8):
                         after = self.ax._attr(el, "AXValue")
@@ -656,7 +945,7 @@ class WindowBoundExecutor:
                         time.sleep(0.01)
         return False
 
-    def _post_unicode(self, pid: int, wid: int, text: str) -> None:
+    def _post_unicode(self, pid: int, text: str) -> None:
         chunk_size = 20
         for i in range(0, len(text), chunk_size):
             chunk = text[i : i + chunk_size]
@@ -666,29 +955,33 @@ class WindowBoundExecutor:
                 Q.CGEventKeyboardSetUnicodeString(ev, utf16_len, chunk)
                 Q.CGEventSetIntegerValueField(ev, Q.kCGEventSourceUserData, OUR_TAG)
                 Q.CGEventPostToPid(pid, ev)
-            time.sleep(0.005)
+            time.sleep(0.006)
 
-    def _post_key_chord(self, pid: int, wid: int, raw_keys: list[str], geom: FrameGeometry | None = None) -> None:
+    def _post_key_chord(self, pid: int, raw_keys: list[str], geom: FrameGeometry | None = None) -> None:
         keys = [normalize_key(k) or k.lower() for k in raw_keys]
         self._check_refused_chord(keys)
         app = self.ax.ensure_enhanced(pid)
         focused = self.ax._attr(app, "AXFocusedUIElement")
-        # Ensure the largest browser window (not macOS ScreenCaptureKit sharing indicator) owns key routing
         ax_wins = list(self.ax._attr(app, "AXWindows") or [])
         if ax_wins:
-            ax_wins.sort(key=lambda w: (f := self.ax._frame(w)) and (f[2] * f[3]) or 0.0, reverse=True)
-            main_win = ax_wins[0]
+            main_win = None
+            if geom is not None:
+                main_win, _ = self.ax._match_ax_window(app, geom)
+            if main_win is None:
+                ax_wins.sort(key=lambda w: (f := self.ax._frame(w)) and (f[2] * f[3]) or 0.0, reverse=True)
+                main_win = ax_wins[0]
             if not self.ax._attr(main_win, "AXMain"):
                 AS.AXUIElementSetAttributeValue(main_win, "AXMain", True)
             f_role = str(self.ax._attr(focused, "AXRole") or "") if focused is not None else ""
             if focused is None or f_role not in TEXT_ROLES:
                 if geom is not None:
-                    web_root, _ = self.ax._find_web_area(app, geom)
+                    web_root, _, _ = self.ax._find_web_area(app, geom)
                     if web_root is not None:
                         AS.AXUIElementSetAttributeValue(web_root, "AXFocused", True)
                 AS.AXUIElementSetAttributeValue(main_win, "AXFocused", True)
                 time.sleep(0.02)
                 focused = self.ax._attr(app, "AXFocusedUIElement") or self._last_focused
+
         # Handle cmd+a on focused text field via AXSelectedTextRange first
         if len(keys) == 2 and "a" in keys and ("cmd" in keys or "rightcmd" in keys):
             if focused is not None and str(self.ax._attr(focused, "AXRole") or "") in TEXT_ROLES:
@@ -701,7 +994,6 @@ class WindowBoundExecutor:
         mods = [k for k in keys if k in MODIFIERS]
         mains = [k for k in keys if k not in MODIFIERS]
         fl = flags_for(mods)
-
         mod_mask = (
             Q.kCGEventFlagMaskAlphaShift
             | Q.kCGEventFlagMaskShift
@@ -741,7 +1033,6 @@ class WindowBoundExecutor:
         if not raw or "\n" in raw or "\r" in raw:
             raise ValueError(f"invalid command line: {line!r}")
 
-        # Expand #N shorthand for click/double/press/type
         m_el_click = re.match(r"^(click|double|press)\s+#(\d+)$", raw, re.I)
         if m_el_click:
             verb_el = m_el_click.group(1).lower()
@@ -751,14 +1042,15 @@ class WindowBoundExecutor:
             ex, ey = element_map[nid]
             raw = f"{'double' if verb_el == 'double' else 'click'} {ex} {ey}"
 
-        m_el_type = re.match(r'^type\s+#(\d+)\s+(.+)$', raw, re.I)
+        m_el_type = re.match(r"^(type|replace)\s+#(\d+)\s+(.+)$", raw, re.I)
         if m_el_type:
-            nid = int(m_el_type.group(1))
+            v_type = m_el_type.group(1).lower()
+            nid = int(m_el_type.group(2))
             if nid not in element_map:
                 raise ValueError(f"unknown element #{nid}; call freefall_observe first")
             ex, ey = element_map[nid]
             await self.run_line(f"click {ex} {ey}", geom, element_map)
-            raw = f"type {m_el_type.group(2)}"
+            raw = f"{v_type} {m_el_type.group(3)}"
 
         tokens = shlex.split(raw)
         if not tokens:
@@ -794,7 +1086,6 @@ class WindowBoundExecutor:
                 self._post_mouse(geom.pid, wid, bounds, up_t, cg_btn, gx, gy, c, 0.0)
                 if c < count:
                     await asyncio.sleep(0.025)
-            # If clicked on a text input, ensure AX focus for immediate background typing
             if btn == "left":
                 self._ax_focus_at(geom.pid, gx, gy)
             return f"{raw} (ok)", verb
@@ -819,16 +1110,26 @@ class WindowBoundExecutor:
             if win is None:
                 raise ValueError("no_target_window")
             wid, bounds = win
+            dx, dy = gx2 - gx1, gy2 - gy1
+            dist = math.hypot(dx, dy)
             self._post_mouse(geom.pid, wid, bounds, Q.kCGEventMouseMoved, Q.kCGMouseButtonLeft, gx1, gy1, 0, 0.0)
             await asyncio.sleep(0.015)
             self._post_mouse(geom.pid, wid, bounds, Q.kCGEventLeftMouseDown, Q.kCGMouseButtonLeft, gx1, gy1, 1, 1.0)
-            await asyncio.sleep(0.03)
-            steps = 12
+            await asyncio.sleep(0.045)
+            # Initial 4px hysteresis nudge so HTML5 dragstart / jQuery UI / scrollbar grab engages cleanly
+            if dist > 6.0:
+                nx = gx1 + dx * (4.5 / dist)
+                ny = gy1 + dy * (4.5 / dist)
+                self._post_mouse(geom.pid, wid, bounds, Q.kCGEventLeftMouseDragged, Q.kCGMouseButtonLeft, nx, ny, 1, 1.0)
+                await asyncio.sleep(0.032)
+            steps = 14
             for i in range(1, steps + 1):
-                ix = gx1 + (gx2 - gx1) * i / steps
-                iy = gy1 + (gy2 - gy1) * i / steps
+                ix = gx1 + dx * i / steps
+                iy = gy1 + dy * i / steps
                 self._post_mouse(geom.pid, wid, bounds, Q.kCGEventLeftMouseDragged, Q.kCGMouseButtonLeft, ix, iy, 1, 1.0)
                 await asyncio.sleep(0.012)
+            # Brief dwell over target so dragover / drop zone activates before mouseUp
+            await asyncio.sleep(0.03)
             self._post_mouse(geom.pid, wid, bounds, Q.kCGEventLeftMouseUp, Q.kCGMouseButtonLeft, gx2, gy2, 1, 0.0)
             return f"{raw} (ok)", "drag"
 
@@ -841,7 +1142,6 @@ class WindowBoundExecutor:
             if win is None:
                 raise ValueError("no_target_window")
             wid, bounds = win
-            # Scale screenshot pixels to display points; positive DY = scroll down -> negative wheel delta
             scale_x = geom.area_w / max(1.0, float(geom.shot_w))
             scale_y = geom.area_h / max(1.0, float(geom.shot_h))
             rem_x = -round(dx * scale_x)
@@ -864,28 +1164,32 @@ class WindowBoundExecutor:
                     await asyncio.sleep(0.018)
             return f"{raw} (ok)", "scroll"
 
-        if verb == "type":
+        if verb in ("type", "replace"):
             if len(tokens) < 2:
-                raise ValueError('type needs "text"')
+                raise ValueError(f'{verb} needs "text"')
             text = tokens[1]
-            if not self._ax_type(geom.pid, text):
-                wid = geom.windows[0][0]
-                self._post_unicode(geom.pid, wid, text)
-            return f"{raw} (ok)", "type"
+            is_replace = verb == "replace"
+            if not self._ax_type(geom.pid, text, replace_all=is_replace):
+                if is_replace:
+                    self._post_key_chord(geom.pid, ["cmd", "a"], geom=geom)
+                    await asyncio.sleep(0.02)
+                    self._post_key_chord(geom.pid, ["delete"], geom=geom)
+                    await asyncio.sleep(0.02)
+                self._post_unicode(geom.pid, text)
+            return f"{raw} (ok)", verb
 
         if verb == "press":
             if len(tokens) < 2:
                 raise ValueError("press needs KEY")
             chord = [k for k in tokens[1].split("+") if k]
-            wid = geom.windows[0][0]
-            self._post_key_chord(geom.pid, wid, chord, geom=geom)
+            self._post_key_chord(geom.pid, chord, geom=geom)
             return f"{raw} (ok)", "press"
 
         raise ValueError(f"unsupported command verb: {verb}")
 
 
 # ---------------------------------------------------------------------------
-# Live-Only Freefall Bridge (zero subprocess scope check + fast caching)
+# Live-Only Freefall Bridge (zero subprocess scope + lightweight live probe)
 # ---------------------------------------------------------------------------
 
 
@@ -898,6 +1202,10 @@ class LiveOnly:
         self.last_mode: str = "background"
         self.last_seq: int = 0
         self.last_shot_size: tuple[int, int] | None = None
+        self.last_win_sig: tuple[Any, ...] | None = None
+        self.selected_wid: int | None = None
+        self.last_img_url: str = ""
+        self.last_img_seq: int = 0
 
     async def close(self) -> None:
         pass
@@ -911,23 +1219,7 @@ class LiveOnly:
             raise ValueError("Select a single app in Freefall > Settings > Privacy before use.")
         return _resolve_target_pid(who_s)
 
-    async def call(self, op: str, **kwargs: Any) -> Any:
-        pid: int | None = None
-        if op not in ("stop", "tasks", "task_status"):
-            pid = self.check_scope()
-        if op in ("set_mode", "run_task") and kwargs.get("mode") in ("dry-run", "guide"):
-            raise ValueError("This adapter requires a live input mode.")
-
-        # Route background `act` through our fixed WindowBoundExecutor
-        if op == "act" and self.last_mode == "background" and pid is not None:
-            lines = kwargs.get("lines") or []
-            geom = await self.ensure_geometry(pid)
-            results: list[str] = []
-            for line in lines:
-                status, _ = await self.executor.run_line(line, geom, self.last_element_map)
-                results.append(status)
-            return results
-
+    async def _raw_socket(self, op: str, **kwargs: Any) -> Any:
         p = socket_path(int(os.getenv("FREEFALL_PORT", "8765")))
         try:
             rd, wr = await asyncio.open_unix_connection(p, limit=16 << 20)
@@ -944,7 +1236,29 @@ class LiveOnly:
             raise ValueError(res["error"])
         if "value" not in res:
             raise ValueError("No live app connection. No local fallback.")
-        v = res["value"]
+        return res["value"]
+
+    async def ping_live(self) -> None:
+        """Verify Freefall.app is live over Unix socket without transferring a full JPEG (~2 ms)."""
+        await self._raw_socket("tasks")
+
+    async def call(self, op: str, **kwargs: Any) -> Any:
+        pid: int | None = None
+        if op not in ("stop", "tasks", "task_status"):
+            pid = self.check_scope()
+        if op in ("set_mode", "run_task") and kwargs.get("mode") in ("dry-run", "guide"):
+            raise ValueError("This adapter requires a live input mode.")
+
+        if op == "act" and self.last_mode == "background" and pid is not None:
+            lines = kwargs.get("lines") or []
+            geom = await self.ensure_geometry(pid)
+            results: list[str] = []
+            for line in lines:
+                status, _ = await self.executor.run_line(line, geom, self.last_element_map)
+                results.append(status)
+            return results
+
+        v = await self._raw_socket(op, **kwargs)
         if op == "observe":
             mode = v.get("mode")
             if mode not in ("background", "drive"):
@@ -963,14 +1277,27 @@ class LiveOnly:
             raise ValueError("Simulated action, not a live result.")
         return v
 
-    async def ensure_geometry(self, pid: int) -> FrameGeometry:
-        if self.last_shot_size is None or self.last_geom is None or self.last_geom.pid != pid:
+    async def ensure_geometry(self, pid: int, window_title: str | None = None) -> FrameGeometry:
+        wins = _pid_windows(pid)
+        sig = _window_sig(wins)
+        need_observe = (
+            self.last_shot_size is None
+            or self.last_geom is None
+            or self.last_geom.pid != pid
+            or self.last_win_sig != sig
+        )
+        if need_observe:
             obs = await self.call("observe")
             if self.last_shot_size is None:
                 raw = base64.b64decode(obs["jpeg"])
                 self.last_shot_size = _jpeg_size(raw) or (1280, 960)
+            self.last_win_sig = sig
+        else:
+            await self.ping_live()
         sw, sh = self.last_shot_size
-        geom = _compute_geometry(pid, sw, sh)
+        geom = _compute_geometry(pid, sw, sh, window_title=window_title, preferred_wid=self.selected_wid)
+        if window_title and geom.preferred_wid is not None:
+            self.selected_wid = geom.preferred_wid
         self.last_geom = geom
         return geom
 
@@ -990,30 +1317,78 @@ def _want_image(flag: str | bool, has_canvas: bool, sparse: bool) -> bool:
     return has_canvas or sparse
 
 
-# Override freefall_observe with fast AX + exact JPEG coords + smart auto-image
+# Override freefall_observe with fast AX, scroll progress, multi-window, lightweight probe & ruler overlay
 server._tool_manager._tools.pop("freefall_observe", None)
 
 
 @server.tool()
-async def freefall_observe(include_image: str = "auto"):
-    """Observe the Freefall Private-mode target app. Returns compact UI elements with exact JPEG pixel coordinates @(x,y), visible page text, screen size, mode, and seq.
-    include_image: 'auto' (default: text-only for DOM/native UI for speed; automatically attaches the JPEG screenshot when a canvas or sparse visual UI is detected), 'always', or 'never'."""
+async def freefall_observe(
+    include_image: str = "auto",
+    window_title: str | None = None,
+    crop: list[int] | None = None,
+):
+    """Observe the Freefall Private-mode target app. Returns compact UI elements with exact JPEG pixel coordinates @(x,y), visible page text, scroll progress, image size, mode, and seq.
+    include_image: 'auto' (default: text-only for DOM/native UI for speed; automatically attaches a JPEG screenshot with a 100px JPEG-pixel coordinate ruler when a canvas/SVG/visual surface is detected), 'always', or 'never'.
+    window_title: optional title substring to lock a specific window when the app has multiple windows.
+    crop: optional [x, y, w, h] in JPEG pixels to zoom into a sub-region (implies image attachment; ruler labels stay in full-frame JPEG pixels)."""
     pid = bridge.check_scope()
-    obs = await bridge.call("observe")
-    jpeg_b64 = obs.pop("jpeg")
-    obs.pop("tasks", None)
+    wins = _pid_windows(pid)
+    sig = _window_sig(wins)
+    force_img = (crop is not None) or _want_image(include_image, False, False)
+
+    # Lightweight warm path: skip JPEG transfer unless cold, window geometry changed, or image requested
+    jpeg_b64: str | None = None
+    seq = bridge.last_seq
+    need_obs_now = (
+        force_img
+        or bridge.last_shot_size is None
+        or bridge.last_geom is None
+        or bridge.last_geom.pid != pid
+        or bridge.last_win_sig != sig
+    )
+    if need_obs_now:
+        obs = await bridge.call("observe")
+        jpeg_b64 = obs.pop("jpeg")
+        seq = int(obs.get("seq", seq))
+        bridge.last_win_sig = sig
+    else:
+        await bridge.ping_live()
+
     sw, sh = bridge.last_shot_size or (1280, 960)
-    geom = _compute_geometry(pid, sw, sh)
+    geom = _compute_geometry(pid, sw, sh, window_title=window_title, preferred_wid=bridge.selected_wid)
+    if window_title and geom.preferred_wid is not None:
+        bridge.selected_wid = geom.preferred_wid
     bridge.last_geom = geom
 
-    snap = bridge.ax.snapshot(geom)
+    snap = bridge.ax.snapshot(geom, window_title=window_title)
+    if window_title and geom.preferred_wid is not None:
+        bridge.selected_wid = geom.preferred_wid
     bridge.last_element_map = snap["element_map"]
     sparse = len(snap["elements"]) < 2 and len(snap["page_text"]) < 2
-    attach = _want_image(include_image, snap["has_canvas"], sparse)
+    attach = (crop is not None) or _want_image(include_image, snap["has_canvas"], sparse)
+
+    if attach:
+        page_changed = bool(snap["url"]) and snap["url"] != bridge.last_img_url
+        if jpeg_b64 is None:
+            obs = await bridge.call("observe")
+            jpeg_b64 = obs.pop("jpeg")
+            seq = int(obs.get("seq", seq))
+        # Guard against 4-fps ScreenCaptureKit 1-frame lag right after page navigation
+        if page_changed and seq == bridge.last_img_seq:
+            for _ in range(4):
+                await asyncio.sleep(0.12)
+                obs2 = await bridge.call("observe")
+                seq2 = int(obs2.get("seq", seq))
+                if seq2 != seq:
+                    jpeg_b64 = obs2.pop("jpeg")
+                    seq = seq2
+                    break
+        bridge.last_img_url = snap["url"]
+        bridge.last_img_seq = seq
 
     payload: dict[str, Any] = {
-        "mode": obs.get("mode"),
-        "seq": obs.get("seq"),
+        "mode": bridge.last_mode,
+        "seq": seq,
         "image_size": [sw, sh],
         "has_canvas": snap["has_canvas"],
         "elements": snap["elements"],
@@ -1023,24 +1398,32 @@ async def freefall_observe(include_image: str = "auto"):
         payload["title"] = snap["title"]
     if snap["url"]:
         payload["url"] = snap["url"]
+    if snap["scroll"] is not None:
+        payload["scroll"] = snap["scroll"]
     if snap["canvas_rects"]:
         payload["canvas_rects"] = snap["canvas_rects"]
-    if attach:
-        payload["image_attached"] = True
-    else:
-        payload["hint"] = "Use @(x,y) pixel coords directly with freefall_step; pass include_image='always' only if pixels are needed."
+    if len(snap["windows"]) > 1:
+        payload["windows"] = snap["windows"]
 
-    out: list[Any] = [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
-    if attach:
-        out.append(ImageContent(type="image", data=jpeg_b64, mimeType="image/jpeg"))
+    out: list[Any] = []
+    if attach and jpeg_b64:
+        annotated_b64, grid_meta = _draw_coordinate_ruler(jpeg_b64, canvas_rects=snap["canvas_rects"], crop=crop)
+        payload["image_attached"] = True
+        payload["ruler"] = grid_meta
+        payload["hint"] = "Read target coordinates directly from the blue pixel ruler ticks on the image (full-frame JPEG pixels) and pass them as-is to freefall_step."
+        out.append(TextContent(type="text", text=json.dumps(payload, ensure_ascii=False)))
+        out.append(ImageContent(type="image", data=annotated_b64, mimeType="image/jpeg"))
+    else:
+        payload["hint"] = "Use @(x,y) pixel coords directly with freefall_step; pass include_image='always' or crop=[x,y,w,h] only if pixels are needed."
+        out.append(TextContent(type="text", text=json.dumps(payload, ensure_ascii=False)))
     return out
 
 
 @server.tool()
 async def freefall_step(lines: list[str], settle_ms: int = 80, include_image: str = "auto"):
-    """Execute 1-20 actions in one batch through Freefall (background window-bound CGEvent/AX or drive), wait briefly, and return updated UI text, elements, and diff.
-    Actions use JPEG pixels (or #N from freefall_observe): click X Y, double X Y, right_click X Y, drag X1 Y1 X2 Y2, scroll X Y DX DY (positive DY scrolls down), type "text", press KEY, wait MS.
-    include_image: 'auto' (default: returns compact text/AX diff without screenshot when text changed; attaches JPEG if a canvas had no AX text change), 'always', or 'never'."""
+    """Execute 1-20 actions in one batch through Freefall (background window-bound CGEvent/AX or drive), wait briefly, and return updated UI text, elements, scroll progress, and diff.
+    Actions use JPEG pixels (or #N from freefall_observe): click X Y, double X Y, right_click X Y, drag X1 Y1 X2 Y2, scroll X Y DX DY (positive DY scrolls down), type "text", replace "text", press KEY, wait MS.
+    include_image: 'auto' (default: returns compact text/AX diff without screenshot when text changed; attaches JPEG with pixel ruler if a canvas had no AX text change), 'always', or 'never'."""
     if not lines or len(lines) > 20 or not 0 <= settle_ms <= 3000:
         raise ValueError("Expected 1-20 actions, settle_ms 0-3000.")
 
@@ -1060,7 +1443,6 @@ async def freefall_step(lines: list[str], settle_ms: int = 80, include_image: st
     else:
         actions = await bridge.call("act", lines=lines)
 
-    # Give Chromium enough settle time for smooth-scroll/drag animations to finish
     effective_settle = settle_ms
     if any(v in ("scroll", "drag") for v in verbs):
         effective_settle = max(effective_settle, 160)
@@ -1078,7 +1460,11 @@ async def freefall_step(lines: list[str], settle_ms: int = 80, include_image: st
 
     before_set = set(before_snap["page_text"])
     added_text = [t for t in after_snap["page_text"] if t not in before_set]
-    ax_changed = (after_snap["page_text"] != before_snap["page_text"]) or (after_snap["elements"] != before_snap["elements"])
+    ax_changed = (
+        (after_snap["page_text"] != before_snap["page_text"])
+        or (after_snap["elements"] != before_snap["elements"])
+        or (after_snap["scroll"] != before_snap["scroll"])
+    )
 
     s_flag = str(include_image or "auto").strip().lower()
     if isinstance(include_image, bool):
@@ -1088,7 +1474,6 @@ async def freefall_step(lines: list[str], settle_ms: int = 80, include_image: st
     elif s_flag in ("never", "false", "0", "no"):
         attach = False
     else:
-        # Auto: only attach screenshot if AX didn't show a text change on a canvas/sparse page
         sparse = len(after_snap["elements"]) < 2 and len(after_snap["page_text"]) < 2
         attach = (after_snap["has_canvas"] or sparse) and not ax_changed
 
@@ -1101,19 +1486,23 @@ async def freefall_step(lines: list[str], settle_ms: int = 80, include_image: st
         "elements": after_snap["elements"],
         "image_size": [geom.shot_w, geom.shot_h],
     }
+    if after_snap["scroll"] is not None:
+        payload["scroll"] = after_snap["scroll"]
 
-    jpeg_b64: str | None = None
+    annotated_b64: str | None = None
     if attach:
         obs = await bridge.call("observe")
         jpeg_b64 = obs.pop("jpeg")
+        annotated_b64, grid_meta = _draw_coordinate_ruler(jpeg_b64, canvas_rects=after_snap["canvas_rects"])
         payload["seq"] = obs.get("seq")
         payload["image_attached"] = True
+        payload["ruler"] = grid_meta
     elif not ax_changed:
         payload["warning"] = "No AX change detected; recheck or pass include_image='always' before retrying."
 
     out: list[Any] = [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
-    if attach and jpeg_b64:
-        out.append(ImageContent(type="image", data=jpeg_b64, mimeType="image/jpeg"))
+    if attach and annotated_b64:
+        out.append(ImageContent(type="image", data=annotated_b64, mimeType="image/jpeg"))
     return out
 
 
